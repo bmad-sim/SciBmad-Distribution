@@ -43,7 +43,7 @@ easier one and is recommended. The app installer route is documented at the
 very end of this README file.
 
 Note that the distribution ships its own Julia, so Julia does not need to be installed
-separately. The bundled Julia is version 1.12.
+separately. The bundled Julia is version 1.13.
 
 ### Conda Install (recommended)
 
@@ -107,7 +107,7 @@ It is important not to confuse the two. When you are in Julia, you can see which
 using the command `Sys.BINDIR`. The result when running standard Julia is something like:
 ```julia
 julia> Sys.BINDIR
-"/Users/dcs32/.julia/juliaup/julia-1.12.7+0.aarch64.apple.darwin14/Julia-1.12.app/Contents/Resources/julia/bin"
+"/Users/dcs32/.julia/juliaup/julia-1.13.3+0.aarch64.apple.darwin14/Julia-1.13.app/Contents/Resources/julia/bin"
 ```
 When using the Distribution executable, the result is something like:
 ```julia
@@ -251,11 +251,18 @@ whatever kernel it defaults to.
   records the Julia version the build dependencies were resolved against, and the
   release workflow installs exactly the versions it pins.
 
-- **Delete the previous release from anaconda.org before publishing a new one.** The channel's
-  storage quota is about 10 GiB and a release is about 5 GiB, so only two fit.
-  A push to Anaconda.org that that would lift the storage over the limit fails with
-  `402 Payment Required` after every platform has built,
-   and leaves a version on the channel with no files under it. See Issue #32.
+- **A conda publish keeps the previous release on anaconda.org and deletes older ones.**
+  The channel's storage quota is about 10 GiB and a release is about 4-5 GiB, so only two
+  fit. A push that would lift the storage over the limit fails with `402 Payment Required`
+  after every platform has built, and leaves a version on the channel with no files under
+  it (Issue #32). The conda workflow therefore deletes everything older than the previous
+  release before uploading, using its organization token. If several old versions are
+  there, the one kept is the newest of those with the most platforms.
+
+  To drop the previous release as well, tick `remove_previous_release` when running the
+  workflow. That happens after the upload, and only if the new release has every platform
+  the previous one has. Creating a GitHub release also publishes, and always keeps the
+  previous release. Deleted files cannot be recovered.
 
 - In GitHub under the `Actions` menu, press `Build Release Assets` and then `Run workflow`. 
   To have the bundles attached to a release, put the tag of an existing release in the optional
@@ -313,14 +320,21 @@ Some things about this are not obvious from the files:
   First, `build.bat` installs the payload into `%PREFIX%\sb` rather than the
   `libexec\scibmad` used on macOS and Linux, which saves 13 characters.
 
-  Second, the Windows payload is pruned (`prune_for_windows!` in `stage.jl`). Unpruned,
-  Qt's private headers reached 199 characters inside the payload. Two kinds of file are
-  removed:
-  - in artifacts: `include/`, `lib/cmake/` and Qt's `objects-*` directories
-  - in package sources: `test/`, `docs/` and `benchmark(s)/`
+  Second, the payload is pruned (see the next item). Unpruned, Qt's private headers
+  reached 199 characters inside the payload.
 
-  Two directories are removed from every platform's payload, not only Windows
-  (`prune_unused!`):
+  Staging fails if any path is still longer than `WINDOWS_MAX_RELPATH` (165). The GitHub
+  runners have long paths enabled and short workspace paths, so without this check CI
+  would never see the problem.
+  After pruning, the longest path is a DifferentiationInterface extension source, at
+  160 characters. The precompile caches depend on it, so it stays. With that and `sb`,
+  the install fits for any user name of up to 22 characters, even with conda under
+  `AppData\Local`; Windows user names have at most 20. Only a conda root deeper than
+  usual should need long paths enabled.
+
+- On every platform, files that nothing uses at run time are pruned from the payload.
+  Applied to the macOS arm64 0.6.0 package, this takes the payload from 3.9 GB to 2.9 GB
+  and, by estimate, the package from 944 MB to about 635 MB. `prune_unused!` in `stage.jl` removes:
   - NonlinearNormalForm's `fpp-ptc-sandbox/`. It holds Fortran experiments, along with
     CMake build output that the released package commits: about 600 files and 16 MB,
     none of which the package loads.
@@ -328,15 +342,33 @@ Some things about this are not obvious from the files:
     They are read only by a QML engine, and nothing in the distribution starts one. GR's
     Qt viewer `gksqt` is a QtWidgets program.
 
+  `prune_dev_files!` removes (compressed sizes from the macOS arm64 0.6.0 package):
+  - `*.dSYM` debug symbols, macOS only: 525 MB, 75 MB compressed.
+  - `share/julia/clones/`, Pkg's git clone of SciBmad, which it reads only to add or
+    update SciBmad in the bundled environment: 76 MB, already compressed.
+  - Package `test/`, `docs/` and `benchmark(s)/` directories: 247 MB, 100 MB compressed.
+  - In artifacts: `include/`, `lib/cmake/`, `lib/pkgconfig/`, `share/{doc,man,info,gtk-doc}/`,
+    Qt's `objects-*` directories, and static libraries (`*.a`, but not those in Julia's
+    own `lib/`, which Julia links package images against): about 130 MB,
+    28 MB compressed.
+  - Julia's stdlib caches built for `--check-bounds=yes`, when a cache built without it
+    exists too: 54 packages, 160 MB, 28 MB compressed. Only a `--check-bounds=yes`
+    session (mostly `Pkg.test`) uses them; it now compiles those stdlibs once into the
+    user depot.
+
   Nothing a precompile cache header lists is deleted, because a missing source file
-  would make Julia recompile that package. Staging then fails if any path is still
-  longer than `WINDOWS_MAX_RELPATH` (165). The GitHub runners have long paths enabled
-  and short workspace paths, so without this check CI would never see the problem.
-  After pruning, the longest path is a DifferentiationInterface extension source, at
-  160 characters. The precompile caches depend on it, so it stays. With that and `sb`,
-  the install fits for any user name of up to 22 characters, even with conda under
-  `AppData\Local`; Windows user names have at most 20. Only a conda root deeper than
-  usual should need long paths enabled.
+  would make Julia recompile that package. On Windows, pruning runs after symlinks are
+  dereferenced, since that can copy in new files.
+
+- `stage.jl` tags the target platform with the bundled Julia's LLVM version
+  (`llvm_version`). JLLs that ship one artifact per LLVM version, such as LLVMExtra_jll
+  (through KernelAbstractions -> Atomix -> UnsafeAtomics -> LLVM.jl), choose theirs at
+  load time with that tag, but AppBundler selects the artifacts to copy without it. Without
+  the tag the payload got the wrong LLVMExtra artifact, LLVM.jl failed to load while
+  packages were precompiled, and SciBmad and about half the other packages were left
+  without a cache. AppBundler still reports success in that case, so `stage.jl` fails the
+  build if any of the project's packages has no precompile cache. `Release.yml` builds
+  through `AppBundler.main` and does not get this fix.
 
 - Every matrix entry names its conda subdir explicitly. rattler-build otherwise infers it
   from the machine it is running on, which is wrong for the macOS targets because both are
@@ -345,7 +377,7 @@ Some things about this are not obvious from the files:
 
 - The upload deliberately does not pass `--force`, so republishing a version that is
   already on the channel fails rather than silently replacing what people have installed.
-  Bump the version instead, or remove the old files on anaconda.org first.
+  Bump the version instead, or remove the old files from anaconda.org first.
 
 - Publishing needs an `ANACONDA_API_TOKEN` repository secret holding a token created from
   inside the `bmad-sim` organization on anaconda.org, with "Allow write access to the API
@@ -356,14 +388,15 @@ Some things about this are not obvious from the files:
 ## Patches
 
 Files under `meta/patches/<Package>/…` are copied over the corresponding files of the bundled
-packages during the build. Five patches are currently applied:
+packages during the build. Six patches are currently applied:
 
 - `meta/patches/GLMakie/src/precompiles.jl` — GLMakie's `@setup_workload` block opens an
   OpenGL screen, which is not available while packages are precompiled into the bundle. The
   patched copy comments that block out and keeps the static `precompile()` statements. It was
-  generated from GLMakie v0.13.13 and must be regenerated when GLMakie is upgraded: copy
-  `src/precompiles.jl` from the new version and comment out the `macro compile` definition
-  and the `let @setup_workload … end` block.
+  generated from GLMakie v0.13.17 and must be regenerated when GLMakie is upgraded: copy
+  `src/precompiles.jl` from the new version and comment out the `macro compile` definition,
+  the `is_context_unavailable` and `precompile_screen` helpers, and the
+  `let @setup_workload … end` block.
 
 - `meta/patches/PythonCall/src/Core/juliacall.jl` — PythonCall locates its bundled `juliacall`
   Python package through `ROOT_DIR`, which is `dirname(dirname(@__DIR__))` and is therefore
@@ -371,9 +404,18 @@ packages during the build. Five patches are currently applied:
   installed somewhere else, so the recorded path no longer exists and `using PythonCall` fails
   with `ModuleNotFoundError: No module named 'juliacall'`. The patched copy locates the package
   through the load path instead, which follows the bundle wherever it is installed. It was
-  generated from PythonCall v0.9.35 and must be regenerated when PythonCall is upgraded: copy
+  generated from PythonCall v0.9.37 and must be regenerated when PythonCall is upgraded: copy
   `src/Core/juliacall.jl` from the new version and replace the two uses of `ROOT_DIR` inside
   `init_juliacall` with the load-path lookup.
+
+- `meta/patches/PythonCall/src/Core/stdlib.jl` — the same `ROOT_DIR` problem, when Julia is
+  started from Python (juliacall, which the Python package `scibmad` uses to run the
+  distribution): `init_stdlib` then runs `pysrc/juliacall/init.jl` at the baked path, and
+  starting fails with `SystemError: opening file ".../init.jl"`. The patched copy locates
+  PythonCall through the load path, as the `juliacall.jl` patch does. It was generated from
+  PythonCall v0.9.37 and must be regenerated when PythonCall is upgraded: copy
+  `src/Core/stdlib.jl` from the new version and replace the use of `ROOT_DIR` in
+  `init_stdlib` with the load-path lookup.
 
 - `meta/patches/PythonCall/src/C/C.jl` — PythonCall asks CondaPkg to download and resolve a
   Python environment when it is first loaded. The bundle ships its own interpreter in
@@ -381,10 +423,16 @@ packages during the build. Five patches are currently applied:
   copy points PythonCall at the bundled interpreter from `PythonCall.C.__init__`. It runs
   there, rather than from `meta/startup.jl`, because the build needs the same configuration:
   compiling a package that has a PythonCall extension loads PythonCall in a Pkg worker
-  process, which never reads a startup file. The JLL is loaded on every such entry even when
-  the environment variables are already set — Pkg's workers inherit environment variables but
-  not loaded libraries, and Python's `ctypes` (imported by `juliacall` during initialisation)
+  process, which never reads a startup file. The JLL is loaded even when the environment
+  variables are already set: Python's `ctypes` (imported by `juliacall` during initialisation)
   only finds `libffi` because loading the JLL brought it into the process.
+
+  A precompile worker must not load the JLL, though. A cache requires every module that was
+  loaded in the process that wrote it, so the caches of all PythonCall extensions would load
+  Python_jll (see below for why that is bad when Julia is started from Python). While
+  precompiling, the patch therefore finds the interpreter through Python_jll's
+  `Artifacts.toml` and loads `libffi` by itself. `stage.jl` fails the build if any cache
+  requires Python_jll.
 
   The same patch skips the bundled interpreter on macOS x86_64, where Python_jll's build is
   unusable. It is compiled with a 10.10 deployment target, so clang guards the 10.12-only
@@ -394,18 +442,35 @@ packages during the build. Five patches are currently applied:
   to address zero. `python3 -V` survives because it returns before reaching that code;
   anything else dies with `SIGSEGV`. The aarch64 build targets macOS 11, where `getentropy`
   needs no guard, which is why only this one platform is affected. This is an upstream bug in
-  `Python_jll 3.11.12+0`, and the skip can be dropped once a fixed build exists.
+  `Python_jll 3.11.12+0` (not rechecked with the 3.12.15+1 now bundled), and the skip can be
+  dropped once a fixed build exists.
 
-  On those two platforms the same patch also has to find libpython. PythonCall locates it by
-  running `src/C/find_libpython.py`, at a path `@__DIR__` baked in at precompile time — inside
-  the build machine's staging directory, which does not exist on the installed machine. This
-  is the same relocation problem the `juliacall.jl` patch solves for `ROOT_DIR`. The patch
+  An interpreter the user chooses, with `JULIA_PYTHONCALL_EXE` or PythonCall's `exe`
+  preference, replaces the bundled one. The patch then does not load Python_jll: that would put
+  the bundled libpython into the process beside the chosen one, and Julia crashed when the two
+  were different Python versions. CondaPkg stays off in this case too (unless
+  `JULIA_CONDAPKG_BACKEND` is set), because it would make its environment inside the install
+  directory.
+
+  For a chosen interpreter, and on the two platforms without a bundled one, the same patch also
+  has to find libpython. PythonCall locates it by running `src/C/find_libpython.py`, at a path
+  `@__DIR__` baked in at precompile time — inside the build machine's staging directory, which
+  does not exist on the installed machine. This is the same relocation problem the `juliacall.jl` patch solves for `ROOT_DIR`. The patch
   runs the script from where PythonCall actually is and passes the answer in
   `JULIA_PYTHONCALL_LIB`.
 
-  It was generated from PythonCall v0.9.35 and must be regenerated when PythonCall is
+  When Julia is started from Python (juliacall sets `__JULIA_PYTHONCALL_EMBEDDED_LIBPTR__`,
+  which PythonCall itself uses to detect this), PythonCall uses the Python it runs in, and
+  `__init__` skips both functions. Neither this nor anything else may load Python_jll there.
+  It brings the bundled `libpython3.12` into the Python process as a second Python library,
+  which is not safe (e.g. with Linux's flat symbol namespace). It also sets `PYTHONHOME` to the
+  bundled interpreter, so that Python processes started from there (`subprocess`,
+  `multiprocessing`) no longer find the packages of their own environment.
+
+  It was generated from PythonCall v0.9.37 and must be regenerated when PythonCall is
   upgraded: copy `src/C/C.jl` from the new version and re-apply the block after the
-  `include`s along with the two calls in `__init__`.
+  `include`s along with the two calls in `__init__`, inside their check for
+  `__JULIA_PYTHONCALL_EMBEDDED_LIBPTR__`.
 
 - `meta/patches/IJulia/deps/deps.jl` — IJulia refuses to load unless `deps/deps.jl` exists:
   `src/IJulia.jl` aborts with `IJulia not properly installed. Please run Pkg.build("IJulia")`.
@@ -449,7 +514,9 @@ CondaPkg's environment management off; left to itself, PythonCall would try to r
 environment on first use, which would both impose the wait this distribution exists to avoid
 and fail outright, since it would have to write inside the read-only install directory.
 Packages can still be added to that interpreter from within the distribution with `CondaPkg`
-once it is pointed at a writable environment.
+once it is pointed at a writable environment. To use a Python of your own instead, such as one
+with your packages in a conda environment, set `JULIA_PYTHONCALL_EXE` to its path before
+starting `scibmad`. PythonCall needs Python 3.10 or later.
 
 Two platforms get no bundled interpreter. Python_jll has no Windows build at all, and its
 macOS x86_64 build is broken — it segfaults during interpreter startup on every Intel Mac,

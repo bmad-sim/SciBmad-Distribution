@@ -32,6 +32,11 @@ on:
         required: false
         default: ''
         type: string
+      remove_previous_release:
+        description: 'After a complete upload, also delete the previous release from anaconda.org (by default it is kept, and only older ones are deleted). Cannot be undone.'
+        required: false
+        default: false
+        type: boolean
   release:
     types: [created]
 
@@ -100,7 +105,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
         with:
-          version: '1.12'
+          version: '1.13'
       - uses: julia-actions/cache@v3
 
       # See Release.yml: `Pkg.build()` is not redundant with `instantiate`, because
@@ -143,9 +148,18 @@ jobs:
 
       # `stage.jl` unsets CI and sets JULIA_CONDAPKG_BACKEND itself -- see the
       # comments in that file -- so unlike Release.yml this step needs neither.
+      #
+      # Linux x86_64 precompiles two packages at a time instead of Julia's default of
+      # CPU threads + 1. Its runner was lost ("lost communication with the server")
+      # 55 minutes into staging the 0.8 packages, even with the extra swap. The log went
+      # with it, so running out of memory is the likely cause, not a confirmed one.
+      # Exported only where it is wanted: Julia reads an empty value as 1.
       - name: Stage payload
         shell: bash
         run: |
+          if [ "${{ matrix.os }}-${{ matrix.arch }}" = "linux-x86_64" ]; then
+            export JULIA_NUM_PRECOMPILE_TASKS=2
+          fi
           ${{ matrix.xvfb && 'xvfb-run -s ''-screen 0 1024x768x24''' || '' }} \
             julia --project=meta meta/conda/stage.jl \
               --target-arch=${{ matrix.arch }} \
@@ -191,10 +205,8 @@ jobs:
         run: |
           dist=$(julia --project=meta -e '
             import AppBundler
-            using AppBundler: Resources, get_bundle_parameters!
-            prefs = Resources.get_project_preferences(pwd())["AppBundler"]
-            p = get_bundle_parameters!(Dict{String,Any}(), "Project.toml"; preferences = prefs)
-            print(p["APP_VERSION"])')
+            prefs = AppBundler.load_preferences(pwd())["AppBundler"]
+            print(AppBundler.get_bundle_parameters(prefs)["APP_VERSION"])')
 
           # The payload's `index` is uuid/name/version/path, tab separated, and
           # covers every bundled package -- no guessing at the stdlib version
@@ -309,6 +321,61 @@ jobs:
       - name: Install rattler-build
         run: pixi global install rattler-build
 
+      # The channel holds two releases (issue #32): the one being published and the
+      # previous one, which stays so that people can go back to it. Anything older is
+      # deleted here, before the upload, because a third release does not fit. The
+      # channel is therefore never without a complete release, even if the upload
+      # fails. Uses the same org token as the upload, so it needs no maintainer login.
+      #
+      # "Previous" is the highest version among those with the most platforms, so that
+      # what a failed or single-platform publish left behind is not kept in place of a
+      # complete release. A failed upload can leave a version with no files at all.
+      - name: Delete releases older than the previous one
+        id: cleanup
+        env:
+          TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::ANACONDA_API_TOKEN secret is not set; cannot publish."
+            exit 1
+          fi
+          # Files are named scibmad-<version>-<build>.conda, and neither the
+          # version nor the build string contains '-'.
+          new=$(find artifacts -name 'scibmad-*.conda' -exec basename {} \; \
+            | sed -E 's/^scibmad-(.*)-[^-]*\.conda$/\1/' | sort -u)
+          if [ "$(printf '%s\n' "$new" | grep -c .)" -ne 1 ]; then
+            echo "::error::Expected packages of exactly one scibmad version, found: ${new:-none}"
+            exit 1
+          fi
+          echo "Publishing $new"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+          code=$(curl -sS -o channel.json -w '%{http_code}' \
+            https://api.anaconda.org/package/bmad-sim/scibmad)
+          if [ "$code" = 404 ]; then
+            echo "scibmad is not on the channel yet; nothing to delete"
+            exit 0
+          elif [ "$code" != 200 ]; then
+            echo "::error::Could not list the channel (HTTP $code); not deleting or uploading anything."
+            exit 1
+          fi
+
+          previous=$(jq -r --arg new "$new" '
+              [.files[] | select(.version != $new)] | group_by(.version)[]
+              | "\([.[].attrs.subdir] | unique | length) \(.[0].version)"' channel.json \
+            | sort -k1,1n -k2,2V | tail -n 1 | cut -d' ' -f2)
+          echo "Keeping ${previous:-no previous release}"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+
+          jq -r --arg new "$new" --arg previous "$previous" \
+              '.versions[] | select(. != $new and . != $previous)' channel.json > old.txt
+          while IFS= read -r v; do
+            echo "Deleting scibmad $v from anaconda.org"
+            enc=$(jq -rn --arg v "$v" '$v|@uri')
+            curl -sS --fail-with-body -X DELETE -H "Authorization: token $TOKEN" \
+              "https://api.anaconda.org/release/bmad-sim/scibmad/$enc"
+          done < old.txt
+
       # ANACONDA_API_TOKEN must be an org-scoped token for `bmad-sim` with
       # "Allow write access to the API site" enabled. Create it under the
       # organization's Access settings, not a personal account, so that it keeps
@@ -351,3 +418,26 @@ jobs:
             # deliberately. --force was useful only while the channel was empty.
             rattler-build upload anaconda --owner bmad-sim "$pkg"
           done
+
+      # Only on request, and only after the upload, so that the previous release is
+      # still there if the upload fails. Refuses if the new release lacks a platform
+      # the previous one has, e.g. when only one target was built.
+      - name: Delete the previous release
+        if: github.event.inputs.remove_previous_release == 'true' && steps.cleanup.outputs.previous != ''
+        env:
+          TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+          NEW: ${{ steps.cleanup.outputs.new }}
+          PREVIOUS: ${{ steps.cleanup.outputs.previous }}
+        run: |
+          curl -sS --fail -o channel.json https://api.anaconda.org/package/bmad-sim/scibmad
+          lacking=$(jq -r --arg new "$NEW" --arg previous "$PREVIOUS" '
+              def subdirs($v): [.files[] | select(.version == $v) | .attrs.subdir] | unique;
+              subdirs($previous) - subdirs($new) | join(", ")' channel.json)
+          if [ -n "$lacking" ]; then
+            echo "::error::Not deleting $PREVIOUS: $NEW is not on the channel for $lacking"
+            exit 1
+          fi
+          echo "Deleting scibmad $PREVIOUS from anaconda.org"
+          enc=$(jq -rn --arg v "$PREVIOUS" '$v|@uri')
+          curl -sS --fail-with-body -X DELETE -H "Authorization: token $TOKEN" \
+            "https://api.anaconda.org/release/bmad-sim/scibmad/$enc"
